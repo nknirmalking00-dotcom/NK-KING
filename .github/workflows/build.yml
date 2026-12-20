@@ -1,0 +1,507 @@
+name: Build Voice AI APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate All App Files
+        run: |
+          mkdir -p app/src/main/java/com/example/voiceai
+          mkdir -p app/src/main/res/xml
+          echo "sdk.dir=/usr/local/lib/android/sdk" > local.properties
+
+          cat << 'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "VoiceAI"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat << 'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.voiceai"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.voiceai"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes { release { isMinifyEnabled = false } }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-compose:1.9.0")
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.material3:material3")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <application android:label="NK Voice AI" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".VoiceAccessibilityService" android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/res/xml/accessibility_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackSpoken"
+              android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"
+              android:canRetrieveWindowContent="true"
+              android:description="NK Voice AI को फोन कंट्रोल करने दें"
+              android:notificationTimeout="100" />
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/voiceai/VoiceAccessibilityService.kt
+          package com.example.voiceai
+
+          import android.accessibilityservice.AccessibilityService
+          import android.os.Bundle
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+
+          class VoiceAccessibilityService : AccessibilityService() {
+              companion object { var instance: VoiceAccessibilityService? = null }
+              override fun onServiceConnected() { instance = this }
+              override fun onDestroy() { instance = null; super.onDestroy() }
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              fun clickByText(text: String): Boolean {
+                  val root = rootInActiveWindow ?: return false
+                  val nodes = root.findAccessibilityNodeInfosByText(text)
+                  for (node in nodes) {
+                      var curr: AccessibilityNodeInfo? = node
+                      while (curr != null) {
+                          if (curr.isClickable) return curr.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                          curr = curr.parent
+                      }
+                  }
+                  return false
+              }
+
+              fun typeText(text: String): Boolean {
+                  val root = rootInActiveWindow ?: return false
+                  val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+                  val args = Bundle().apply {
+                      putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                  }
+                  return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+              }
+
+              fun scroll(down: Boolean): Boolean {
+                  val root = rootInActiveWindow ?: return false
+                  return root.performAction(
+                      if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                      else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                  )
+              }
+
+              fun goBack() = performGlobalAction(GLOBAL_ACTION_BACK)
+              fun goHome() = performGlobalAction(GLOBAL_ACTION_HOME)
+              fun showRecents() = performGlobalAction(GLOBAL_ACTION_RECENTS)
+
+              fun getScreenText(): String {
+                  val root = rootInActiveWindow ?: return ""
+                  val sb = StringBuilder()
+                  collectText(root, sb)
+                  return sb.toString().take(600)
+              }
+
+              private fun collectText(node: AccessibilityNodeInfo?, sb: StringBuilder) {
+                  if (node == null) return
+                  if (!node.text.isNullOrBlank()) sb.append(node.text).append(" | ")
+                  for (i in 0 until node.childCount) collectText(node.getChild(i), sb)
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/voiceai/MainActivity.kt
+          package com.example.voiceai
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.widget.Toast
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import kotlinx.coroutines.*
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContent { MaterialTheme { VoiceAIApp() } }
+              }
+          }
+
+          data class Strings(
+              val login: String, val name: String, val email: String, val start: String,
+              val settings: String, val home: String, val language: String, val apiKey: String,
+              val save: String, val logout: String, val enableAccessibility: String,
+              val listening: String, val tapToSpeak: String, val geminiHint: String
+          )
+
+          fun getStrings(lang: String): Strings = if (lang == "en") Strings(
+              "Login / Register", "Your Name", "Email or Mobile", "Continue",
+              "Settings", "Home", "Language", "Gemini API Key", "Save", "Logout",
+              "Enable Phone Control (Accessibility)", "Listening...", "Tap Mic & Speak",
+              "Paste your free Gemini API key here"
+          ) else Strings(
+              "लॉगिन / रजिस्टर", "आपका नाम", "ईमेल या मोबाइल", "आगे बढ़ें",
+              "सेटिंग", "होम पेज", "भाषा", "Gemini API Key", "सेव करें", "लॉगआउट",
+              "फोन कंट्रोल चालू करें (Accessibility)", "सुन रहा हूँ...", "माइक दबाओ और बोलो",
+              "यहाँ अपनी फ्री Gemini API Key डालो"
+          )
+
+          @Composable
+          fun VoiceAIApp() {
+              val ctx = LocalContext.current
+              val prefs = remember { ctx.getSharedPreferences("nk_voice_ai", Context.MODE_PRIVATE) }
+              var loggedIn by remember { mutableStateOf(prefs.getBoolean("loggedIn", false)) }
+              var userName by remember { mutableStateOf(prefs.getString("name", "") ?: "") }
+              var lang by remember { mutableStateOf(prefs.getString("lang", "hi") ?: "hi") }
+              var apiKey by remember { mutableStateOf(prefs.getString("apiKey", "") ?: "") }
+              var autoExec by remember { mutableStateOf(prefs.getBoolean("autoExec", true)) }
+              var screen by remember { mutableStateOf("home") }
+              val s = getStrings(lang)
+
+              if (!loggedIn) {
+                  LoginScreen(s) { n, _ ->
+                      userName = n.ifBlank { "User" }
+                      prefs.edit().putBoolean("loggedIn", true).putString("name", userName).apply()
+                      loggedIn = true
+                  }
+                  return
+              }
+
+              if (screen == "settings") {
+                  SettingsScreen(s, lang, apiKey, autoExec,
+                      onLang = { lang = it; prefs.edit().putString("lang", it).apply() },
+                      onApiKey = { apiKey = it; prefs.edit().putString("apiKey", it).apply() },
+                      onAuto = { autoExec = it; prefs.edit().putBoolean("autoExec", it).apply() },
+                      onBack = { screen = "home" },
+                      onLogout = { prefs.edit().putBoolean("loggedIn", false).apply(); loggedIn = false }
+                  )
+              } else {
+                  HomeScreen(s, userName, lang, apiKey, autoExec, onSettings = { screen = "settings" })
+              }
+          }
+
+          @Composable
+          fun LoginScreen(s: Strings, onStart: (String, String) -> Unit) {
+              var name by remember { mutableStateOf("") }
+              var email by remember { mutableStateOf("") }
+              Column(Modifier.fillMaxSize().padding(24.dp), Arrangement.Center, Alignment.CenterHorizontally) {
+                  Text(s.login, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                  Spacer(Modifier.height(20.dp))
+                  OutlinedTextField(name, { name = it }, label = { Text(s.name) }, modifier = Modifier.fillMaxWidth())
+                  Spacer(Modifier.height(10.dp))
+                  OutlinedTextField(email, { email = it }, label = { Text(s.email) }, modifier = Modifier.fillMaxWidth())
+                  Spacer(Modifier.height(20.dp))
+                  Button({ onStart(name, email) }, Modifier.fillMaxWidth()) { Text(s.start) }
+              }
+          }
+
+          @Composable
+          fun HomeScreen(s: Strings, userName: String, lang: String, apiKey: String, autoExec: Boolean, onSettings: () -> Unit) {
+              val ctx = LocalContext.current
+              var listening by remember { mutableStateOf(false) }
+              var status by remember { mutableStateOf(s.tapToSpeak) }
+              var lastUser by remember { mutableStateOf("") }
+              var lastAi by remember { mutableStateOf("") }
+              var tts by remember { mutableStateOf<TextToSpeech?>(null) }
+              var recognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
+
+              DisposableEffect(Unit) {
+                  tts = TextToSpeech(ctx) {}
+                  onDispose { tts?.stop(); tts?.shutdown(); recognizer?.destroy() }
+              }
+
+              LaunchedEffect(Unit) {
+                  if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      ActivityCompat.requestPermissions(ctx as ComponentActivity, arrayOf(Manifest.permission.RECORD_AUDIO), 101)
+                  }
+              }
+
+              fun processCommand(command: String) {
+                  lastUser = command
+                  status = if (lang == "hi") "सोच रहा हूँ..." else "Thinking..."
+                  CoroutineScope(Dispatchers.IO).launch {
+                      val screenText = VoiceAccessibilityService.instance?.getScreenText() ?: ""
+                      val reply = askGemini(command, screenText, apiKey, lang)
+                      withContext(Dispatchers.Main) {
+                          lastAi = reply
+                          status = reply
+                          tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, null, "nk")
+                          if (autoExec) executeAction(reply)
+                      }
+                  }
+              }
+
+              fun startListening() {
+                  val rec = SpeechRecognizer.createSpeechRecognizer(ctx)
+                  recognizer = rec
+                  val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (lang == "hi") "hi-IN" else "en-IN")
+                      putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                  }
+                  rec.setRecognitionListener(object : android.speech.RecognitionListener {
+                      override fun onReadyForSpeech(p: Bundle?) { listening = true; status = s.listening }
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(r: Float) {}
+                      override fun onBufferReceived(b: ByteArray?) {}
+                      override fun onEndOfSpeech() { listening = false }
+                      override fun onError(e: Int) { listening = false; status = "फिर से बोलो..." }
+                      override fun onResults(r: Bundle?) {
+                          listening = false
+                          val text = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                          if (!text.isNullOrBlank()) processCommand(text)
+                      }
+                      override fun onPartialResults(p: Bundle?) {
+                          val text = p?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                          if (!text.isNullOrBlank()) lastUser = text
+                      }
+                      override fun onEvent(t: Int, p: Bundle?) {}
+                  })
+                  rec.startListening(intent)
+              }
+
+              Column(Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState()), Alignment.CenterHorizontally) {
+                  Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+                      Text("${s.home} • $userName", fontWeight = FontWeight.Bold)
+                      TextButton(onClick = onSettings) { Text("⚙️ ${s.settings}") }
+                  }
+                  Spacer(Modifier.height(16.dp))
+                  Text(if (VoiceAccessibilityService.instance != null) "✅ Phone Control ON" else "⚠️ Phone Control OFF")
+                  if (VoiceAccessibilityService.instance == null) {
+                      Spacer(Modifier.height(8.dp))
+                      Button(onClick = {
+                          ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                          Toast.makeText(ctx, "NK Voice AI ON करें", Toast.LENGTH_LONG).show()
+                      }) { Text(s.enableAccessibility) }
+                  }
+                  Spacer(Modifier.height(24.dp))
+                  Card(Modifier.fillMaxWidth()) {
+                      Column(Modifier.padding(16.dp)) {
+                          Text(s.tapToSpeak, fontWeight = FontWeight.Bold)
+                          Spacer(Modifier.height(6.dp))
+                          Text("🗣 $lastUser")
+                          Spacer(Modifier.height(6.dp))
+                          Text("🤖 $lastAi")
+                      }
+                  }
+                  Spacer(Modifier.height(24.dp))
+                  Button(
+                      onClick = {
+                          if (listening) { recognizer?.stopListening(); listening = false } else startListening()
+                      },
+                      modifier = Modifier.size(110.dp)
+                  ) { Text(if (listening) "⏹" else "🎤", style = MaterialTheme.typography.headlineLarge) }
+                  Spacer(Modifier.height(12.dp))
+                  Text(status)
+              }
+          }
+
+          @Composable
+          fun SettingsScreen(
+              s: Strings, lang: String, apiKey: String, autoExec: Boolean,
+              onLang: (String) -> Unit, onApiKey: (String) -> Unit,
+              onAuto: (Boolean) -> Unit, onBack: () -> Unit, onLogout: () -> Unit
+          ) {
+              val ctx = LocalContext.current
+              var keyInput by remember { mutableStateOf(apiKey) }
+              Column(Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState())) {
+                  Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+                      TextButton(onClick = onBack) { Text("← ${s.home}") }
+                      Text(s.settings, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                  }
+                  Spacer(Modifier.height(20.dp))
+                  Text("${s.language}:", fontWeight = FontWeight.Bold)
+                  Row {
+                      Button({ onLang("hi") }) { Text("हिंदी") }
+                      Spacer(Modifier.width(10.dp))
+                      Button({ onLang("en") }) { Text("English") }
+                  }
+                  Spacer(Modifier.height(24.dp))
+                  Text("${s.apiKey}:", fontWeight = FontWeight.Bold)
+                  OutlinedTextField(keyInput, { keyInput = it }, label = { Text(s.geminiHint) }, modifier = Modifier.fillMaxWidth())
+                  Spacer(Modifier.height(8.dp))
+                  Button({ onApiKey(keyInput.trim()) }) { Text(s.save) }
+                  Spacer(Modifier.height(24.dp))
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("Auto Execute: ")
+                      Switch(checked = autoExec, onCheckedChange = onAuto)
+                  }
+                  Spacer(Modifier.height(24.dp))
+                  Button({ ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }, Modifier.fillMaxWidth()) {
+                      Text(s.enableAccessibility)
+                  }
+                  Spacer(Modifier.height(24.dp))
+                  OutlinedButton(onLogout, Modifier.fillMaxWidth()) { Text(s.logout) }
+              }
+          }
+
+          suspend fun askGemini(command: String, screenText: String, apiKey: String, lang: String): String {
+              if (apiKey.isBlank()) return if (lang == "hi") "पहले Settings में Gemini API Key डालो।" else "Add Gemini API Key in Settings."
+              val prompt = """
+                  You control an Android phone. User speaks in ${if (lang == "hi") "Hindi/Hinglish" else "English"}.
+                  Screen text: $screenText
+                  Command: $command
+                  Reply ONLY in one format if phone action needed:
+                  CLICK: <text>
+                  TYPE: <text>
+                  SCROLL_DOWN
+                  SCROLL_UP
+                  BACK
+                  HOME
+                  RECENTS
+                  OPEN: <app name>
+                  Otherwise reply in 1 short sentence in ${if (lang == "hi") "Hindi" else "English"}.
+              """.trimIndent()
+              return try {
+                  val client = OkHttpClient()
+                  val body = JSONObject().put("contents", JSONArray().put(
+                      JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                  ))
+                  val req = Request.Builder()
+                      .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$apiKey")
+                      .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+                  val resp = client.newCall(req).execute().body?.string() ?: ""
+                  JSONObject(resp).optJSONArray("candidates")?.optJSONObject(0)
+                      ?.optJSONObject("content")?.optJSONArray("parts")
+                      ?.optJSONObject(0)?.optString("text") ?: "No reply"
+              } catch (e: Exception) { "Error: ${e.message}" }
+          }
+
+          fun executeAction(aiReply: String) {
+              val svc = VoiceAccessibilityService.instance ?: return
+              val r = aiReply.trim()
+              when {
+                  r.startsWith("CLICK:", true) -> svc.clickByText(r.substringAfter("CLICK:").trim())
+                  r.startsWith("TYPE:", true) -> svc.typeText(r.substringAfter("TYPE:").trim())
+                  r.equals("SCROLL_DOWN", true) -> svc.scroll(true)
+                  r.equals("SCROLL_UP", true) -> svc.scroll(false)
+                  r.equals("BACK", true) -> svc.goBack()
+                  r.equals("HOME", true) -> svc.goHome()
+                  r.equals("RECENTS", true) -> svc.showRecents()
+                  r.startsWith("OPEN:", true) -> {
+                      val name = r.substringAfter("OPEN:").trim().lowercase()
+                      val pkg = when {
+                          name.contains("youtube") -> "com.google.android.youtube"
+                          name.contains("whatsapp") -> "com.whatsapp"
+                          name.contains("camera") || name.contains("कैमरा") -> "com.android.camera2"
+                          name.contains("setting") || name.contains("सेटिंग") -> "com.android.settings"
+                          name.contains("clock") || name.contains("घड़ी") -> "com.google.android.deskclock"
+                          else -> name
+                      }
+                      val intent = svc.packageManager.getLaunchIntentForPackage(pkg)
+                      if (intent != null) {
+                          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          svc.startActivity(intent)
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: NK-Voice-AI-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
